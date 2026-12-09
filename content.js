@@ -13,6 +13,7 @@
 
   const STORAGE_KEY_DATA = "examix_import_source_list";
   const STORAGE_KEY_ACTIVE = "examix_import_is_active";
+  const STORAGE_KEY_PHASE = "examix_import_phase";
   const STORAGE_KEY_STATS = "examix_import_total_filled";
   const STORAGE_KEY_TARGET_PAGE = "examix_import_target_page";
   const STORAGE_KEY_MODE = "examix_import_mode";
@@ -30,13 +31,18 @@
 
   const normalizeText = (value) =>
     toEnglishDigits(String(value ?? ""))
-      .normalize("NFKD")
-      .replace(/[\u064b-\u065f\u0670\u0640]/g, "")
+      .normalize("NFKC")
+      .replace(/[\u064b-\u0652\u0670\u0640]/g, "")
       .replace(/[أإآٱ]/g, "ا")
       .replace(/ى/g, "ي")
       .replace(/ة/g, "ه")
       .replace(/\s+/g, "")
       .trim();
+
+  const isAbsentGrade = (value) => {
+    const normalized = normalizeText(value);
+    return normalized.startsWith("غائب") || normalized.startsWith("غايب");
+  };
 
   const normalizeIdentity = (value) =>
     toEnglishDigits(String(value ?? "")).replace(/[\s\-_]/g, "");
@@ -401,12 +407,14 @@
       if (!rawGrade || rawGrade === "-") continue;
 
       let grade;
-      if (normalizeText(rawGrade).startsWith("غائب")) {
+      let isAbsent = false;
+      if (isAbsentGrade(rawGrade)) {
         if (!fillAbsentAsZero) {
           absentSkipped++;
           continue;
         }
         grade = 0;
+        isAbsent = true;
       } else {
         grade = scoreValue(rawGrade);
         if (grade === null) {
@@ -416,7 +424,7 @@
 
       if (seenIdentities.has(identity)) continue;
       seenIdentities.add(identity);
-      sourceRows.push({ identity, grade });
+      sourceRows.push({ identity, grade, isAbsent });
     }
 
     if (sourceRows.length === 0) {
@@ -527,9 +535,11 @@
         }
 
         let grade;
-        if (normalizeText(columns[1]).startsWith("غائب")) {
+        let isAbsent = false;
+        if (isAbsentGrade(columns[1])) {
           if (!fillAbsentAsZero) continue;
           grade = 0;
+          isAbsent = true;
         } else {
           grade = scoreValue(columns[1]);
         }
@@ -539,7 +549,7 @@
             `درجة غير صالحة في السطر ${index + 1}: "${columns[1]}".`,
           );
         }
-        sourceRows.push({ identity, grade });
+        sourceRows.push({ identity, grade, isAbsent });
       }
     }
 
@@ -617,25 +627,63 @@
     };
   }
 
-  function updateInputValue(input, mark) {
+  function findAbsenceOption(select, targetValue, targetLabel) {
+    const options = [...select.options];
+    return (
+      options.find((opt) => opt.value === targetValue) ||
+      options.find((opt) => normalizeText(opt.textContent) === targetLabel) ||
+      null
+    );
+  }
+
+  function findAbsenceSelect(input, containerCell) {
+    const searchRoot =
+      containerCell ||
+      input.closest("td")?.parentElement?.closest("td") ||
+      input.closest("td");
+    return (
+      searchRoot?.querySelector(
+        'select[id*="ddlAbsenceType"], select[name*="ddlAbsenceType"]',
+      ) || null
+    );
+  }
+
+  function updateInputValue(input, mark, { isAbsent = false, cell = null } = {}) {
     if (!input) return;
+    const outerCell =
+      cell ||
+      input.closest("td")?.parentElement?.closest("td") ||
+      input.closest("td");
+    const absenceSelect = findAbsenceSelect(input, outerCell);
+
+    if (absenceSelect) {
+      if (isAbsent) {
+        const absentOpt = findAbsenceOption(absenceSelect, "2", "غائب");
+        if (absentOpt) {
+          absenceSelect.value = absentOpt.value;
+          absenceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+      } else if (Number(mark) === 0) {
+        const zeroOpt = findAbsenceOption(absenceSelect, "4", "صفر");
+        if (zeroOpt) {
+          absenceSelect.value = zeroOpt.value;
+          absenceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          return;
+        }
+      } else {
+        const presentOpt = findAbsenceOption(absenceSelect, "1", "حاضر");
+        if (presentOpt && absenceSelect.value !== presentOpt.value) {
+          absenceSelect.value = presentOpt.value;
+          absenceSelect.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      }
+    }
+
     input.value = String(mark);
     input.dispatchEvent(new Event("input", { bubbles: true }));
     input.dispatchEvent(new Event("change", { bubbles: true }));
     input.dispatchEvent(new Event("blur", { bubbles: true }));
-
-    // تحديث حقل hdnDynamic المخفي في نفس الخلية لضمان الحفظ مع ASP.NET WebForms
-    const cell = input.closest("td");
-    const hiddenInput = cell?.querySelector(
-      'input[type="hidden"][id*="hdnDynamic"]',
-    );
-    if (hiddenInput && hiddenInput.value) {
-      const parts = hiddenInput.value.split(",");
-      if (parts.length >= 6) {
-        parts[parts.length - 1] = String(mark);
-        hiddenInput.value = parts.join(",");
-      }
-    }
   }
 
   function processCurrentPage(sourceMap, selectedColumn = null) {
@@ -682,7 +730,10 @@
           source.grade >= 0 &&
           (targetMax === null || source.grade <= targetMax)
         ) {
-          updateInputValue(targetInput, source.grade);
+          updateInputValue(targetInput, source.grade, {
+            isAbsent: Boolean(source.isAbsent),
+            cell: targetCell,
+          });
           filledCount++;
         }
         continue;
@@ -716,7 +767,9 @@
         (performanceMax === null || source.performance <= performanceMax) &&
         source.performance >= 0
       ) {
-        updateInputValue(performanceInput, source.performance);
+        updateInputValue(performanceInput, source.performance, {
+          cell: performanceCell,
+        });
         studentUpdated = true;
       }
 
@@ -727,7 +780,9 @@
         (assessmentMax === null || source.assessment <= assessmentMax) &&
         source.assessment >= 0
       ) {
-        updateInputValue(assessmentInput, source.assessment);
+        updateInputValue(assessmentInput, source.assessment, {
+          cell: assessmentCell,
+        });
         studentUpdated = true;
       }
 
@@ -782,8 +837,25 @@
     };
   }
 
+  function getPagerRow() {
+    return (
+      getTargetTable()?.querySelector("tr.MyPagerStyle") ||
+      document.querySelector("tr.MyPagerStyle")
+    );
+  }
+
+  function getCurrentPageNumber() {
+    const pagerRow = getPagerRow();
+    if (!pagerRow) return 1;
+    for (const span of pagerRow.querySelectorAll("span")) {
+      const num = Number(toEnglishDigits(span.textContent.trim()));
+      if (Number.isInteger(num) && num > 0) return num;
+    }
+    return 1;
+  }
+
   function findNextPageButton(targetPageNum) {
-    const pagerRow = document.querySelector("tr.MyPagerStyle");
+    const pagerRow = getPagerRow();
     if (!pagerRow) return null;
 
     const links = [...pagerRow.querySelectorAll("a")];
@@ -812,9 +884,37 @@
     return null;
   }
 
+  function findSaveButton() {
+    const candidates = [
+      ...document.querySelectorAll(
+        'input[type="submit"], input[type="button"], button, a',
+      ),
+    ].filter((el) => {
+      if (el.disabled || el.closest(`#${TOOLBAR_ID}`)) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+
+    const getLabel = (el) =>
+      normalizeText(el.tagName === "INPUT" ? el.value : el.textContent);
+
+    return (
+      candidates.find((el) => getLabel(el) === "حفظ") ||
+      candidates.find((el) => getLabel(el) === "حفظالدرجات") ||
+      candidates.find(
+        (el) =>
+          getLabel(el).includes("حفظ") &&
+          !getLabel(el).includes("تراجع") &&
+          !getLabel(el).includes("الغاء"),
+      ) ||
+      null
+    );
+  }
+
   function clearImportSession() {
     for (const key of [
       STORAGE_KEY_ACTIVE,
+      STORAGE_KEY_PHASE,
       STORAGE_KEY_DATA,
       STORAGE_KEY_STATS,
       STORAGE_KEY_TARGET_PAGE,
@@ -1073,7 +1173,7 @@
       } catch {}
     });
     const absentText = document.createElement("span");
-    absentText.textContent = "رصد الطالب الغائب «غائب (0)» بدرجة 0";
+    absentText.textContent = "رصد الطالب الغائب «غائب (0)» كـ «غائب» (أو 0)";
     absentRow.append(absentCheckbox, absentText);
 
     // زر تصفير عمود محدد
@@ -1387,6 +1487,7 @@
           sessionStorage.removeItem(STORAGE_KEY_TARGET_COLUMN);
         }
         sessionStorage.setItem(STORAGE_KEY_ACTIVE, "true");
+        sessionStorage.setItem(STORAGE_KEY_PHASE, "fill");
         sessionStorage.setItem(STORAGE_KEY_STATS, "0");
         sessionStorage.setItem(STORAGE_KEY_TARGET_PAGE, "2");
 
@@ -1397,18 +1498,14 @@
         const result = processCurrentPage(sourceMap, targetColumn);
         sessionStorage.setItem(STORAGE_KEY_STATS, String(result.filledCount));
 
-        const nextButton = findNextPageButton(2);
-        if (nextButton) {
-          status.textContent = `تم رصد (${result.filledCount} طالب) في الصفحة الأولى، جاري الانتقال للصفحة 2...`;
-          sessionStorage.setItem(STORAGE_KEY_TARGET_PAGE, "3");
-          await new Promise((resolve) => setTimeout(resolve, 800));
-          nextButton.click();
-        } else {
-          status.textContent = `✓ اكتمل الرصد! تم رصد درجات (${result.filledCount}) طالب. تذكر الضغط على «حفظ» في نظام نور.`;
-          clearImportSession();
-          input.disabled = false;
-          pasteButton.disabled = false;
-        }
+        await advanceOrSavePage({
+          filledCount: result.filledCount,
+          totalFilled: result.filledCount,
+          targetPageNum: 2,
+          status,
+          input,
+          pasteButton,
+        });
       } catch (error) {
         clearImportSession();
         input.disabled = false;
@@ -1587,6 +1684,168 @@
     }, 300);
   }
 
+  async function clickNextAndWait(targetPageNum, status, input, pasteButton) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    const nextButton = findNextPageButton(targetPageNum);
+    if (!nextButton) {
+      if (status) {
+        status.textContent =
+          "✓ اكتمل الرصد بنجاح! تم رصد جميع الصفحات المتاحة.";
+      }
+      clearImportSession();
+      if (input) input.disabled = false;
+      if (pasteButton) pasteButton.disabled = false;
+      return;
+    }
+
+    if (status) {
+      status.textContent = `تم الحفظ، جاري الانتقال للصفحة ${targetPageNum}...`;
+    }
+
+    sessionStorage.setItem(STORAGE_KEY_PHASE, "fill");
+    sessionStorage.setItem(STORAGE_KEY_TARGET_PAGE, String(targetPageNum + 1));
+
+    let unloading = false;
+    window.addEventListener(
+      "beforeunload",
+      () => {
+        unloading = true;
+      },
+      { once: true },
+    );
+
+    nextButton.click();
+
+    // مراقبة الانتقال سواء عبر إعادة تحميل الصفحة أو UpdatePanel
+    let checks = 0;
+    let fallbackSubmitted = false;
+    const poll = setInterval(() => {
+      checks++;
+      if (unloading) {
+        clearInterval(poll);
+        return;
+      }
+      if (getCurrentPageNumber() === targetPageNum) {
+        clearInterval(poll);
+        resumeImportProcess();
+        return;
+      }
+      if (checks === 5 && !fallbackSubmitted) {
+        fallbackSubmitted = true;
+        const freshButton = findNextPageButton(targetPageNum) || nextButton;
+        const actionStr = `${freshButton.getAttribute("href") || ""} ${freshButton.getAttribute("onclick") || ""}`;
+        const match = actionStr.match(
+          /__doPostBack\(\s*['"]([^'"]+)['"]\s*,\s*['"]([^'"]*)['"]\s*\)/,
+        );
+        if (match) {
+          const form = freshButton.closest("form") || document.forms[0];
+          const targetField = document.querySelector(
+            'input[name="__EVENTTARGET"]',
+          );
+          const argField = document.querySelector(
+            'input[name="__EVENTARGUMENT"]',
+          );
+          if (form && targetField && argField) {
+            targetField.value = match[1];
+            argField.value = match[2];
+            HTMLFormElement.prototype.submit.call(form);
+            return;
+          }
+        }
+      }
+      if (checks >= 18) {
+        clearInterval(poll);
+        if (status) {
+          status.textContent = `اضغط على رقم الصفحة (${targetPageNum}) في جدول نور للمتابعة تلقائياً.`;
+        }
+      }
+    }, 300);
+  }
+
+  async function advanceOrSavePage({
+    filledCount,
+    totalFilled,
+    targetPageNum,
+    status,
+    input,
+    pasteButton,
+  }) {
+    const nextButton = findNextPageButton(targetPageNum);
+    if (!nextButton) {
+      if (status) {
+        status.textContent = `✓ اكتمل الرصد بنجاح! تم رصد درجات (${totalFilled}) طالب عبر جميع الصفحات. تذكر الضغط على «حفظ» في نظام نور.`;
+      }
+      clearImportSession();
+      if (input) input.disabled = false;
+      if (pasteButton) pasteButton.disabled = false;
+      return;
+    }
+
+    if (filledCount > 0) {
+      const saveButton = findSaveButton();
+      sessionStorage.setItem(STORAGE_KEY_PHASE, "after_save");
+      sessionStorage.setItem(STORAGE_KEY_TARGET_PAGE, String(targetPageNum));
+
+      if (saveButton) {
+        if (status) {
+          status.textContent = `تم رصد (${filledCount} طالب)، جاري الحفظ ثم الانتقال للصفحة ${targetPageNum}...`;
+        }
+        const prevTable = getTargetTable();
+        let unloading = false;
+        window.addEventListener(
+          "beforeunload",
+          () => {
+            unloading = true;
+          },
+          { once: true },
+        );
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        saveButton.click();
+
+        // مراقبة اكتمال الحفظ في حال استخدام UpdatePanel بدون إعادة تحميل الصفحة
+        let checks = 0;
+        let tableReplaced = false;
+        const poll = setInterval(() => {
+          checks++;
+          if (unloading) {
+            clearInterval(poll);
+            return;
+          }
+          const currentTable = getTargetTable();
+          if (
+            prevTable &&
+            (!document.contains(prevTable) || currentTable !== prevTable)
+          ) {
+            tableReplaced = true;
+          }
+          if (
+            tableReplaced &&
+            currentTable &&
+            currentTable.querySelectorAll("tr").length > 2
+          ) {
+            clearInterval(poll);
+            resumeImportProcess();
+            return;
+          }
+          if (checks >= 15) {
+            clearInterval(poll);
+            if (status) {
+              status.textContent = `تم رصد (${filledCount} طالب). اضغط «حفظ» في نور ثم انتقل للصفحة ${targetPageNum} للمتابعة.`;
+            }
+          }
+        }, 300);
+      } else if (status) {
+        status.textContent = `تم رصد (${filledCount} طالب). اضغط «حفظ» في نور وسيتم الانتقال تلقائياً للصفحة ${targetPageNum}...`;
+      }
+      return;
+    }
+
+    if (status) {
+      status.textContent = `لم تتغير درجات هذه الصفحة، جاري الانتقال للصفحة ${targetPageNum}...`;
+    }
+    await clickNextAndWait(targetPageNum, status, input, pasteButton);
+  }
+
   async function resumeImportProcess() {
     const toolbar = document.getElementById(TOOLBAR_ID);
     const status = toolbar?.querySelector("p");
@@ -1602,6 +1861,35 @@
         if (input) input.disabled = false;
         if (pasteButton) pasteButton.disabled = false;
         return;
+      }
+
+      let totalFilled = Number(
+        sessionStorage.getItem(STORAGE_KEY_STATS) ||
+          localStorage.getItem(STORAGE_KEY_STATS) ||
+          "0",
+      );
+      let targetPageNum = Number(
+        sessionStorage.getItem(STORAGE_KEY_TARGET_PAGE) ||
+          localStorage.getItem(STORAGE_KEY_TARGET_PAGE) ||
+          "2",
+      );
+      const phase =
+        sessionStorage.getItem(STORAGE_KEY_PHASE) ||
+        localStorage.getItem(STORAGE_KEY_PHASE) ||
+        "fill";
+
+      if (phase === "after_save") {
+        if (getCurrentPageNumber() >= targetPageNum) {
+          sessionStorage.setItem(STORAGE_KEY_PHASE, "fill");
+          targetPageNum = getCurrentPageNumber() + 1;
+          sessionStorage.setItem(
+            STORAGE_KEY_TARGET_PAGE,
+            String(targetPageNum),
+          );
+        } else {
+          await clickNextAndWait(targetPageNum, status, input, pasteButton);
+          return;
+        }
       }
 
       const sourceList = JSON.parse(rawData);
@@ -1622,40 +1910,19 @@
           "تعذر استعادة عمود الدرجة المحدد بعد الانتقال بين الصفحات.",
         );
       }
-      let totalFilled = Number(
-        sessionStorage.getItem(STORAGE_KEY_STATS) ||
-          localStorage.getItem(STORAGE_KEY_STATS) ||
-          "0",
-      );
-      let targetPageNum = Number(
-        sessionStorage.getItem(STORAGE_KEY_TARGET_PAGE) ||
-          localStorage.getItem(STORAGE_KEY_TARGET_PAGE) ||
-          "2",
-      );
 
       const result = processCurrentPage(sourceMap, selectedColumn);
       totalFilled += result.filledCount;
       sessionStorage.setItem(STORAGE_KEY_STATS, String(totalFilled));
 
-      const nextButton = findNextPageButton(targetPageNum);
-      if (nextButton) {
-        if (status) {
-          status.textContent = `تم رصد (${result.filledCount}) في هذه الصفحة. الانتقال للصفحة ${targetPageNum}... (الإجمالي: ${totalFilled})`;
-        }
-        sessionStorage.setItem(
-          STORAGE_KEY_TARGET_PAGE,
-          String(targetPageNum + 1),
-        );
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        nextButton.click();
-      } else {
-        if (status) {
-          status.textContent = `✓ اكتمل الرصد بنجاح! تم رصد درجات (${totalFilled}) طالب عبر جميع الصفحات. تذكر الضغط على «حفظ» في نظام نور.`;
-        }
-        clearImportSession();
-        if (input) input.disabled = false;
-        if (pasteButton) pasteButton.disabled = false;
-      }
+      await advanceOrSavePage({
+        filledCount: result.filledCount,
+        totalFilled,
+        targetPageNum,
+        status,
+        input,
+        pasteButton,
+      });
     } catch (error) {
       if (status) {
         status.textContent =
