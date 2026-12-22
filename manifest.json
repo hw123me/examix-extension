@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "إكزامكس — رصد الدرجات في نظام نور",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "استيراد درجات اختبارات إكزامكس إلى صفحة رصد الدرجات في نظام نور.",
   "icons": {
     "16": "icons/icon16.png",
@@ -15,6 +15,14 @@
         "https://noor.moe.gov.sa/Noor/EduWaveEducational/DegreesEducationalPathSystem.aspx*"
       ],
       "js": ["content.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://noor.moe.gov.sa/Noor/EduWavek12Portal/ReportPages/*/StudentInfoReport.aspx*",
+        "https://noor.moe.gov.sa/Noor/EduWavek12Portal/ReportPages/StudentInfoReport.aspx*"
+      ],
+      "js": ["report-export.js"],
       "run_at": "document_idle"
     }
   ]
